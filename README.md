@@ -41,4 +41,6 @@ in the main repository (lite bundles only the datasets marked "lite" there).
 Security and privacy: [SECURITY.md](https://github.com/salman12c/signinlens/blob/main/SECURITY.md),
 [PRIVACY.md](https://github.com/salman12c/signinlens/blob/main/PRIVACY.md).
 
+Built with [Claude Code](https://claude.com/claude-code).
+
 Not affiliated with or endorsed by Microsoft. Licensed under the [MIT License](LICENSE).
