@@ -1,0 +1,160 @@
+name: Build lite
+
+# Daily: if salman12c/signinlens has a v* release this repo hasn't built yet, check out that tag,
+# run the tests, build the lite edition and check it is byte-identical to the signinlens-lite.html
+# in that upstream release (reproducible build). Then attest it, publish it as a release here
+# and deploy it to GitHub Pages. Nothing happens when there is no new tag.
+on:
+  schedule:
+    - cron: '41 6 * * *' # daily 06:41 UTC
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream tag to build (default: latest v* release)'
+        required: false
+      force:
+        description: 'Rebuild even if this repo already has a release for the tag'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-lite
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: salman12c/signinlens
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.find.outputs.tag }}
+      build: ${{ steps.find.outputs.build }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUT_TAG: ${{ inputs.tag }}
+      FORCE: ${{ inputs.force }}
+    steps:
+      - id: find
+        run: |
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ]; then
+            # App releases are v*; the upstream repo also has data-* releases, which are skipped.
+            tag=$(gh release list --repo "$UPSTREAM" --exclude-drafts --exclude-pre-releases \
+              --limit 100 --json tagName,publishedAt \
+              --jq '[.[] | select(.tagName | test("^v[0-9]"))] | sort_by(.publishedAt) | last | .tagName // ""')
+          fi
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "No upstream v* release to build."; echo "build=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "$FORCE" != "true" ]; then
+            echo "$tag is already built here."; echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Building $tag."; echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # create the release in this repo
+      id-token: write # sign the attestation
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      # Actions are pinned to full commit SHAs (tag in the comment).
+      - name: Check out the upstream tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: refs/tags/${{ needs.check.outputs.tag }}
+          fetch-depth: 0 # build info needs commit time and tags
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Fetch pinned datasets (verified by SHA-256)
+        run: pnpm data:pull
+      - run: pnpm check:fixtures
+      - run: pnpm test
+      - name: Build (both editions; only lite is published here)
+        env:
+          SIL_TAG: ${{ needs.check.outputs.tag }}
+          SIL_SOURCE_REPO: ${{ env.UPSTREAM }}
+        run: pnpm build
+      - run: pnpm check:size
+      - name: Install Playwright browser
+        run: pnpm exec playwright install --with-deps chromium
+      - name: End-to-end trust tests on the lite build
+        run: pnpm exec playwright test --project lite-http --project lite-file
+
+      - name: Byte-identical to the upstream release
+        run: |
+          gh release download "$TAG" --repo "$UPSTREAM" --pattern SHA256SUMS --dir upstream
+          want=$(grep ' signinlens-lite.html$' upstream/SHA256SUMS | cut -d' ' -f1)
+          got=$(sha256sum dist/lite/index.html | cut -d' ' -f1)
+          echo "upstream $want"; echo "this     $got"
+          if [ -z "$want" ] || [ "$want" != "$got" ]; then
+            echo "::error::The lite build does not match signinlens-lite.html in $UPSTREAM $TAG"; exit 1
+          fi
+      - name: Package
+        run: |
+          mkdir out site
+          cp dist/lite/index.html out/signinlens-lite.html
+          (cd out && sha256sum signinlens-lite.html > SHA256SUMS)
+          cp out/signinlens-lite.html site/index.html
+          cp out/SHA256SUMS site/SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/signinlens-lite.html
+      - name: Publish the release here
+        run: |
+          hash=$(cut -d' ' -f1 out/SHA256SUMS)
+          commit=$(git rev-parse HEAD)
+          {
+            echo "SignInLens Lite built from [\`$UPSTREAM@$TAG\`](https://github.com/$UPSTREAM/releases/tag/$TAG) (commit \`$commit\`)."
+            echo
+            echo "SHA-256 \`$hash\`, identical to \`signinlens-lite.html\` in the upstream release."
+            echo "Live at https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/ (the same bytes)."
+            echo
+            echo '```sh'
+            echo "gh attestation verify signinlens-lite.html --repo $GITHUB_REPOSITORY"
+            echo '```'
+          } > notes.md
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+          else
+            gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --latest \
+              --title "SignInLens Lite $TAG" --notes-file notes.md
+          fi
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
