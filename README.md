@@ -24,7 +24,7 @@ from disk.
 ## Check it yourself
 
 ```sh
-gh release download v0.1.0 --repo salman12c/signinlens-lite
+gh release download v0.1.2 --repo salman12c/signinlens-lite
 gh attestation verify signinlens-lite.html --repo salman12c/signinlens-lite
 sha256sum -c SHA256SUMS
 curl -s https://salman12c.github.io/signinlens-lite/ | sha256sum   # same hash
